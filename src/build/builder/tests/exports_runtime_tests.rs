@@ -519,8 +519,8 @@ fn moose_exporter_setup_import_methods_records_exports() {
          1;\n",
     );
     for name in ["has_table", "col", "belongs_to"] {
-        assert!(fa.export_ok.contains(&name.to_string()),
-            "export_ok should contain {}; got {:?}", name, fa.export_ok);
+        assert!(fa.export.contains(&name.to_string()),
+            "a bare `use` imports {}; got {:?}", name, fa.export);
     }
 }
 

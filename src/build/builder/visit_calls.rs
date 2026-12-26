@@ -726,6 +726,15 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// `record_runtime_exports` for names a bare `use` imports.
+    pub(super) fn record_default_exports(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            if !name.is_empty() && !self.export.contains(&name) {
+                self.export.push(name);
+            }
+        }
+    }
+
     /// Form 2 recognizer: does `body` contain a `push @EXPORT, @{"${var}::EXPORT"}`
     /// (or `@EXPORT_OK`) where the symbolic deref interpolates the loop variable
     /// `loop_var`? Matched by shape (rule #10): a `push` whose first arg is an

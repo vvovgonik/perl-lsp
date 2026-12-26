@@ -1087,6 +1087,25 @@ fn a_name_not_asked_for_is_not_called_imported() {
     }
 }
 
+/// What Moose::Exporter sets up, `use` imports without being asked.
+#[test]
+fn a_moose_exporters_names_are_imported_by_default() {
+    let idx = ModuleIndex::new_for_test();
+    idx.set_workspace_root(None);
+    let sugar = "package Sugar;\nuse Moose::Exporter;\n\
+                 Moose::Exporter->setup_import_methods(with_meta => [qw(sweeten)], as_is => ['stir']);\n\
+                 sub sweeten {}\nsub stir {}\n1;\n";
+    idx.insert_cache("Sugar", Some(module_holding("/w/lib/Sugar.pm", sugar)));
+    let source = "use Sugar;\n\n";
+    let tree = crate::index::document::Document::new(source.to_string()).unwrap().tree;
+    let at = Position { line: 1, character: 0 };
+    let items = completion_items_for_test(&parse_analysis(source), &tree, source, at, &idx, None);
+    for name in ["sweeten", "stir"] {
+        let detail = items.iter().find(|i| i.label == name).and_then(|i| i.detail.as_deref());
+        assert!(detail.is_some_and(|d| d.contains("imported from Sugar")), "{name}: {detail:?}");
+    }
+}
+
 /// The names a module exports, read out of the hashes it keeps them in.
 #[test]
 fn an_import_list_reads_exports_kept_in_a_hash() {

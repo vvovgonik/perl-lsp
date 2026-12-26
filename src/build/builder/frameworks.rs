@@ -1143,14 +1143,15 @@ impl<'a> Builder<'a> {
     pub(super) fn detect_exporter_setup_call(&mut self, callee: &str, args: Node<'a>) {
         match callee {
             "setup_import_methods" => {
-                // Moose::Exporter: with_meta + as_is are exported names.
+                // Moose::Exporter: with_meta + as_is are exported names, and
+                // a bare `use` imports them all.
                 let mut names = Vec::new();
                 for key in ["with_meta", "as_is"] {
                     if let Some(list) = self.value_after_key(args, key) {
                         names.extend(self.extract_element_names(&list));
                     }
                 }
-                self.record_runtime_exports(names);
+                self.record_default_exports(names);
                 // Form 3: `also => [ 'Moose', ... ]` re-exports each named
                 // module's surface. The value is a literal module-name list
                 // (string/bareword elements); each is a re-export edge. The
