@@ -10,7 +10,8 @@
 //! write in source order, with no branch or loop joins.
 
 use super::*;
-use crate::model::file_analysis::Binding;
+use crate::model::builtins::{asks_of_operand, builtin_list_op, Asked};
+use crate::model::file_analysis::{Binding, ListOp};
 use crate::model::witnesses::ReadPoint;
 use crate::model::conventions::{name_match_key, split_qualified, split_qualified_var, PERL_SPELLINGS};
 
@@ -21,6 +22,25 @@ pub(super) enum Folded<'a> {
     /// The one callable written into it, as written: `sub {...}` or
     /// `\&name`. A reader takes it as if written at the read.
     Callable(Node<'a>),
+    /// The writes a hash holds the result of, oldest first. Read as pairs
+    /// only when asked for (`Builder::resolve_constant_hash`).
+    Hash(Vec<HashWrite<'a>>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HashWrite<'a> {
+    /// `%h = LIST`
+    List(Node<'a>),
+    /// `@h{LIST} = …`, which adds the keys `LIST` names.
+    Keys(Node<'a>),
+}
+
+/// One pair of a hash. A part the fold can't read is `None`, or lists
+/// nothing.
+pub(super) struct HashPair {
+    pub key: Option<String>,
+    /// The names the value lists: `[qw(a b)]`, `\@names`.
+    pub names: Vec<(String, Span)>,
 }
 
 struct Write<'a> {
@@ -61,6 +81,15 @@ impl<'a> ConstTable<'a> {
                 _ => Some(w),
             })
     }
+}
+
+/// A key written again holds the later value.
+fn last_of_each_key(mut pairs: Vec<HashPair>) -> Vec<HashPair> {
+    let mut seen = std::collections::HashSet::new();
+    pairs.reverse();
+    pairs.retain(|p| p.key.as_ref().is_none_or(|key| seen.insert(key.clone())));
+    pairs.reverse();
+    pairs
 }
 
 impl<'a> Builder<'a> {
@@ -145,7 +174,7 @@ impl<'a> Builder<'a> {
         }
         match self.visible_constant(name, read)?.value.as_ref()? {
             Folded::Strings(values) => Some(values.clone()),
-            Folded::Callable(_) => None,
+            Folded::Callable(_) | Folded::Hash(_) => None,
         }
     }
 
@@ -154,8 +183,150 @@ impl<'a> Builder<'a> {
     pub(super) fn resolve_constant_callable(&self, name: &str, read: Node<'a>) -> Option<Node<'a>> {
         match self.visible_constant(name, read)?.value.as_ref()? {
             Folded::Callable(node) => Some(*node),
-            Folded::Strings(_) => None,
+            Folded::Strings(_) | Folded::Hash(_) => None,
         }
+    }
+
+    /// The writes the hash `name` holds where `read` is.
+    pub(super) fn constant_hash_writes(&self, name: &str, read: Node<'a>) -> &[HashWrite<'a>] {
+        match self.visible_constant(name, read).and_then(|w| w.value.as_ref()) {
+            Some(Folded::Hash(writes)) => writes,
+            _ => &[],
+        }
+    }
+
+    /// The pairs the hash `name` holds where `read` is; none for a hash the
+    /// fold can't read.
+    fn resolve_constant_hash(&self, name: &str, read: Node<'a>) -> Vec<HashPair> {
+        let pairs = |write: &HashWrite<'a>| match *write {
+            HashWrite::List(list) => self.hash_pairs(list),
+            HashWrite::Keys(keys) => {
+                self.extract_string_names(keys).into_iter().map(|k| HashPair { key: Some(k), names: vec![] }).collect()
+            }
+        };
+        last_of_each_key(self.constant_hash_writes(name, read).iter().flat_map(pairs).collect())
+    }
+
+    /// The pairs a list makes as a hash's contents, `%other` spliced in.
+    pub(super) fn hash_pairs(&self, list: Node<'a>) -> Vec<HashPair> {
+        let mut pairs = Vec::new();
+        let mut key: Option<Option<String>> = None;
+        for element in crate::cst::list_elements_or_self(list) {
+            // A word quoted by its `=>` is a key, whatever came before it.
+            let value_of = if element.is(Kind::AutoquotedBareword) { None } else { key.take() };
+            if let Some(key) = value_of {
+                pairs.push(HashPair { key, names: self.names_in_reference(element) });
+            } else if element.is(Kind::Hash) {
+                pairs.extend(self.resolve_constant_hash(element.utf8_text(self.source).unwrap_or_default(), element));
+            } else if element.is(Kind::AnonymousArrayExpression) {
+                // No key is a list: what stands before it is unread.
+                pairs.push(HashPair { key: None, names: self.names_in_reference(element) });
+            } else {
+                key = Some(self.literal_key(&crate::cst::Element::Node(element)).map(|(text, _)| text));
+            }
+        }
+        last_of_each_key(pairs)
+    }
+
+    /// The names listed in the array `value` refers to: `[...]` or `\@names`.
+    fn names_in_reference(&self, value: Node<'a>) -> Vec<(String, Span)> {
+        match value.kind_of() {
+            Kind::AnonymousArrayExpression => self.extract_string_list(value),
+            Kind::RefgenExpression => {
+                let array = value.elements().next().filter(|operand| operand.is(Kind::Array));
+                array.map_or_else(Vec::new, |array| self.extract_string_list(array))
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The names a list element that is no literal stands for: a constant,
+    /// `@names`, or a list read out of a hash of either.
+    pub(super) fn fold_list_element(&self, element: Node<'a>) -> Vec<(String, Span)> {
+        let span = node_to_span(element);
+        if let Some(values) = element.utf8_text(self.source).ok().and_then(|t| self.resolve_constant_strings(t, element)) {
+            return values.into_iter().map(|v| (v, span)).collect();
+        }
+        match element.kind_of() {
+            // `@{ $h{key} }`
+            Kind::Array => {
+                let Some(held) = crate::cst::deref_operand_expr(element) else { return vec![] };
+                let Some((hash, key)) = self.named_hash_element(held) else { return vec![] };
+                let Some((key, _)) = self.literal_key(&crate::cst::Element::Node(key)) else { return vec![] };
+                let pairs = self.resolve_constant_hash(&hash, element);
+                pairs.into_iter().find(|p| p.key.as_ref() == Some(&key)).map_or_else(Vec::new, |p| p.names)
+            }
+            Kind::Func1opCallExpression => {
+                let keys = self.pairs_viewed_by(element, ListOp::Keys).into_iter().filter_map(|p| p.key);
+                keys.map(|k| (k, span)).collect()
+            }
+            Kind::MapGrepExpression => self.fold_map_grep(element),
+            _ => vec![],
+        }
+    }
+
+    /// `map { @$_ } values %h`, and `grep { exists $h{$_} } LIST` or its
+    /// negation.
+    fn fold_map_grep(&self, node: Node<'a>) -> Vec<(String, Span)> {
+        let Some(list) = node.field(Field::List) else { return vec![] };
+        let callback = node.field(Field::Callback).and_then(|cb| crate::cst::map_callback_template(cb, self.source));
+        let Some(mut callback) = callback else { return vec![] };
+        let is_topic = |n: Node<'a>| n.utf8_text(self.source).is_ok_and(|t| t == "$_");
+        if self.builtin_call_name(node).as_deref() == Some("map") {
+            let list = crate::cst::peel_groups(list);
+            let flattens = callback.is(Kind::Array) && crate::cst::deref_operand_expr(callback).is_some_and(is_topic);
+            if !flattens {
+                return vec![];
+            }
+            return self.pairs_viewed_by(list, ListOp::Values).into_iter().flat_map(|p| p.names).collect();
+        }
+        let mut keeps = true;
+        while callback.is(Kind::UnaryExpression) && matches!(self.builtin_call_name(callback).as_deref(), Some("!" | "not")) {
+            let Some(operand) = callback.field(Field::Operand) else { return vec![] };
+            (callback, keeps) = (crate::cst::peel_groups(operand), !keeps);
+        }
+        let asked = Some(callback)
+            .filter(|c| c.is(Kind::Func1opCallExpression))
+            .filter(|c| self.builtin_call_name(*c).as_deref().and_then(asks_of_operand) == Some(Asked::Exists))
+            .and_then(crate::cst::argument_list)
+            .and_then(|element| self.named_hash_element(crate::cst::peel_groups(element)));
+        let Some((hash, _)) = asked.filter(|(_, key)| is_topic(*key)) else { return vec![] };
+        if self.constant_hash_writes(&hash, node).is_empty() {
+            return vec![];
+        }
+        let held: std::collections::HashSet<String> =
+            self.resolve_constant_hash(&hash, node).into_iter().filter_map(|p| p.key).collect();
+        self.extract_string_list(list).into_iter().filter(|(name, _)| held.contains(name) == keeps).collect()
+    }
+
+    /// The pairs of `%h` in `keys %h` or `values %h`, whichever `view` is.
+    fn pairs_viewed_by(&self, call: Node<'a>, view: ListOp) -> Vec<HashPair> {
+        if !call.is(Kind::Func1opCallExpression)
+            || self.builtin_call_name(call).as_deref().and_then(builtin_list_op) != Some(view)
+        {
+            return vec![];
+        }
+        let hash = crate::cst::argument_list(call).map(crate::cst::peel_groups).filter(|h| h.is(Kind::Hash));
+        let Some(hash) = hash else { return vec![] };
+        self.resolve_constant_hash(hash.utf8_text(self.source).unwrap_or_default(), hash)
+    }
+
+    /// `$h{key}` as the hash it reads, `%h`, and its key.
+    fn named_hash_element(&self, element: Node<'a>) -> Option<(String, Node<'a>)> {
+        if !element.is(Kind::HashElementExpression) {
+            return None;
+        }
+        Some((self.hash_named_by(element.field(Field::Hash)?)?, element.field(Field::Key)?))
+    }
+
+    /// The hash a container spells with its element's sigil: `%h` for the
+    /// `$h` of `$h{k}` and the `@h` of `@h{LIST}`.
+    pub(super) fn hash_named_by(&self, container: Node<'a>) -> Option<String> {
+        if crate::cst::deref_operand(container).is_some() {
+            return None;
+        }
+        let name = container.utf8_text(self.source).ok()?.trim_start_matches(|c| PERL_SPELLINGS.is_sigil(c));
+        Some(format!("%{name}"))
     }
 
     /// `read` evaluated once per iteration of the innermost loop binding in
@@ -214,6 +385,11 @@ impl<'a> Builder<'a> {
     /// After `write`, `name` holds `callable` (an anonymous sub or `\&name`).
     pub(super) fn write_constant_callable(&mut self, name: &str, write: Node<'_>, callable: Node<'a>) {
         self.push_constant(name, write.end_position(), Some(Folded::Callable(callable)), None, false);
+    }
+
+    /// After `write`, the hash `name` holds what `writes` made of it.
+    pub(super) fn write_constant_hash(&mut self, name: &str, write: Node<'_>, writes: Vec<HashWrite<'a>>) {
+        self.push_constant(name, write.end_position(), Some(Folded::Hash(writes)), None, false);
     }
 
     /// A loop's binding of `name`, one value per iteration, from `at` (where

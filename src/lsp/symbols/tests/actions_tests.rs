@@ -1060,6 +1060,45 @@ fn an_import_list_offers_the_modules_exports() {
     assert!(here.iter().any(|(l, _)| l == "saw"), "{here:?}");
 }
 
+/// The names a module exports, read out of the hashes it keeps them in.
+#[test]
+fn an_import_list_reads_exports_kept_in_a_hash() {
+    for (exports, default, asked_for) in [
+        // h2xs's module skeleton.
+        ("our %EXPORT_TAGS = (all => [qw(a b)]); our @EXPORT = @{ $EXPORT_TAGS{'all'} };", "a b", ":all"),
+        ("my @l = qw(a b); our %EXPORT_TAGS = (all => \\@l);", "", ":all a b"),
+        ("my %t = (x => [qw(a)], y => [qw(b)]); our %EXPORT_TAGS = (%t, z => [@{$t{x}}, 'c']);", "", ":x :y :z a b c"),
+        ("my %h = (a => 1, b => 2); our @EXPORT_OK = keys %h;", "", "a b"),
+        // A key written again holds what it was given last.
+        ("my %t = (x => [qw(a)]); our %EXPORT_TAGS = (%t, x => [qw(b)]);", "", ":x b"),
+        ("our %EXPORT_TAGS = (x => [qw(a)], y => [qw(b)]); our @EXPORT = map { @$_ } values %EXPORT_TAGS;", "a b", ":x :y"),
+        // POSIX
+        ("my %t = (x => [qw(a b)]); my %e; @e{map {@$_} values %t} = (); our @EXPORT = keys %e;", "a b", ""),
+        ("my %e = (a => 1); my %r = (a => 1, b => 1); our @EXPORT_OK = ('c', grep { !exists $e{$_} } keys %r);", "", "b c"),
+        // What the hash holds is not known: nothing is made up.
+        ("my %h = load(); our @EXPORT_OK = keys %h;", "", ""),
+        ("my %h = (a => 1); our @EXPORT_OK = grep { /x/ } keys %h;", "", ""),
+    ] {
+        let idx = ModuleIndex::new_for_test();
+        idx.set_workspace_root(None);
+        idx.insert_cache("Kept", Some(module_holding("/w/lib/Kept.pm", &format!("package Kept;\n{exports}\n1;\n"))));
+        let source = "use Kept qw();\n";
+        let tree = crate::index::document::Document::new(source.to_string()).unwrap().tree;
+        let at = Position { line: 0, character: 12 };
+        let items = completion_items_for_test(&parse_analysis(source), &tree, source, at, &idx, None);
+        let of = |default: bool| {
+            let mut labels: Vec<&str> = items
+                .iter()
+                .filter(|i| i.detail.as_deref().is_some_and(|d| d.starts_with("@EXPORT")) == default)
+                .map(|i| i.label.as_str())
+                .collect();
+            labels.sort();
+            labels.join(" ")
+        };
+        assert_eq!((of(true).as_str(), of(false).as_str()), (default, asked_for), "{exports}");
+    }
+}
+
 /// Labels offered at `line:character` of `source`, against an empty index.
 fn completion_labels_at(source: &str, line: u32, character: u32) -> Vec<String> {
     let analysis = parse_analysis(source);

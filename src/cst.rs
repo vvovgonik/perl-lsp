@@ -1175,12 +1175,19 @@ pub(crate) fn collects_arg_rest(value: Node, src: &[u8]) -> Option<ArgRest> {
 /// `$r->@{...}`), each with its span, and the node it slices; `None` for an
 /// array slice. A key that is not a constant is left out.
 pub(crate) fn hash_slice_keys<'a>(node: Node<'a>, src: &[u8]) -> Option<(Node<'a>, Vec<(String, Span)>)> {
+    let (base, keys) = hash_slice_parts(node)?;
+    Some((base, listed_keys(keys, src).into_iter().flatten().collect()))
+}
+
+/// The hash a slice reads or writes, and the list of its keys; `None` for
+/// any other node.
+pub(crate) fn hash_slice_parts<'a>(node: Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
     if !matches!(node.kind_of(), Kind::SliceExpression | Kind::KeyvalExpression) {
         return None;
     }
     let base = node.field(Field::Hash).or_else(|| node.field(Field::Hashref))?;
     let keys = node.elements().find(|c| *c != base)?;
-    Some((base, listed_keys(keys, src).into_iter().flatten().collect()))
+    Some((base, keys))
 }
 
 /// The keys a slice names, in order: `None` for one no constant spells,
@@ -1938,7 +1945,7 @@ pub(crate) fn string_content_span(node: Node) -> Span {
 /// reach (the template still holds an unresolved `$_`). A tail that's
 /// conditional, re-assigned, or not an expression statement is an
 /// honest miss: no fold beats a wrong parent.
-fn map_callback_template<'a>(cb: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
+pub(crate) fn map_callback_template<'a>(cb: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
     if !cb.is(Kind::Block) {
         return Some(cb);
     }
@@ -2073,9 +2080,18 @@ pub(crate) fn string_list_with_residue<'t>(
                 return (v, residue);
             }
             Kind::MapGrepExpression => {
-                let v = map_built_strings(node, src, fold);
+                let mut v = map_built_strings(node, src, fold);
+                if v.is_empty() {
+                    v = fold(node);
+                }
                 let residue = v.is_empty();
                 return (v, residue);
+            }
+            Kind::Func1opCallExpression => {
+                let v = fold(node);
+                if !v.is_empty() {
+                    return (v, false);
+                }
             }
             _ => {}
         },
@@ -2099,13 +2115,16 @@ pub(crate) fn string_list_with_residue<'t>(
                 residue |= r;
             }
             Some(LiteralShape::HashRef) | None => match child.kind_of() {
-                Kind::Bareword | Kind::AutoquotedBareword | Kind::Array => {
+                Kind::Bareword | Kind::AutoquotedBareword | Kind::Array | Kind::Func1opCallExpression => {
                     let v = fold(child);
                     residue |= v.is_empty();
                     results.extend(v);
                 }
                 Kind::MapGrepExpression => {
-                    let v = map_built_strings(child, src, fold);
+                    let mut v = map_built_strings(child, src, fold);
+                    if v.is_empty() {
+                        v = fold(child);
+                    }
                     residue |= v.is_empty();
                     results.extend(v);
                 }

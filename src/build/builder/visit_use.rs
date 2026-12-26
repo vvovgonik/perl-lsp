@@ -2,6 +2,7 @@
 //! lists, string folding, assignments, and callee-symbol lookup.
 
 use super::*;
+use super::consts::HashWrite;
 use super::visit_calls::Assigned;
 use crate::cst::LiteralShape;
 
@@ -763,12 +764,7 @@ impl<'a> Builder<'a> {
     /// `cst::string_list`; this wrapper supplies the constant-folding
     /// hook for bareword / `@list` elements, which needs builder state.
     pub(super) fn extract_string_list(&self, node: Node<'a>) -> Vec<(String, Span)> {
-        crate::cst::string_list(node, self.source, &mut |n| {
-            let Ok(text) = n.utf8_text(self.source) else { return vec![] };
-            let Some(values) = self.resolve_constant_strings(text, n) else { return vec![] };
-            let span = node_to_span(n);
-            values.into_iter().map(|v| (v, span)).collect()
-        })
+        crate::cst::string_list(node, self.source, &mut |n| self.fold_list_element(n))
     }
 
     /// Flatten a DSL call's args to `(name, span)` for the `list` projection.
@@ -1319,6 +1315,13 @@ impl<'a> Builder<'a> {
                 }
             } else if !lhs_text.is_empty() {
                 const_writes.push((lhs_var.clone(), self.plain_write_fold(lhs_text, node)));
+            } else if let Some((hash, keys)) = crate::cst::hash_slice_parts(left) {
+                // `@h{LIST} = …` adds to what `%h` holds.
+                if let Some(name) = self.hash_named_by(hash) {
+                    let mut writes = self.constant_hash_writes(&name, node).to_vec();
+                    writes.push(HashWrite::Keys(keys));
+                    const_writes.push((name, ConstFold::Hash(writes)));
+                }
             } else {
                 // A list target (`($m, @l) = …`) has no element-wise fold, so
                 // every variable it assigns loses its fold.
@@ -1360,6 +1363,7 @@ impl<'a> Builder<'a> {
                     ConstFold::Literal(text, span) => self.write_constant_literal(&var, at, text, span),
                     ConstFold::Values(values) => self.write_constant(&var, at, values),
                     ConstFold::Callable(callable) => self.write_constant_callable(&var, at, callable),
+                    ConstFold::Hash(writes) => self.write_constant_hash(&var, at, writes),
                 }
             }
             if let Some(right) = self.assignment_rhs(node) {
@@ -1443,12 +1447,17 @@ impl<'a> Builder<'a> {
 
     /// The fold a plain `VAR = RHS` binds: a scalar takes one string literal
     /// (keeping its span for rename) or a fully foldable interpolation, an
-    /// array the RHS's string list. Anything else is `Values(None)`, a write
+    /// array the RHS's string list, a hash the list written. Anything else
+    /// is `Values(None)`, a write
     /// the fold can't name.
     fn plain_write_fold(&self, var: &str, node: Node<'a>) -> ConstFold<'a> {
         let rhs = self.assignment_rhs(node);
         if var.starts_with('@') {
             return ConstFold::Values(rhs.map(|r| self.extract_string_names(r)));
+        }
+        if var.starts_with('%') {
+            let contents = rhs.filter(|r| crate::cst::is_list_literal(*r) || r.is(Kind::Hash));
+            return contents.map_or(ConstFold::Values(None), |r| ConstFold::Hash(vec![HashWrite::List(r)]));
         }
         if !var.starts_with('$') {
             return ConstFold::Values(None);
@@ -1802,6 +1811,7 @@ enum ConstFold<'a> {
     Literal(String, Span),
     Values(Option<Vec<String>>),
     Callable(Node<'a>),
+    Hash(Vec<HashWrite<'a>>),
 }
 
 /// The kinds a sub or method declaration carries.

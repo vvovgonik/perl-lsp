@@ -908,47 +908,32 @@ impl<'a> Builder<'a> {
     }
 
     /// Fold `%EXPORT_TAGS` membership into the export surface. A tag table is
-    /// a `tag => [ name, ... ], ...` literal: a flat list alternating tag-name
-    /// keys (`autoquoted_bareword`/string at even positions) with member-array
-    /// values (`anonymous_array_expression` at odd positions). Only the *member*
-    /// names are exports — the tag names are selectors, not subs — so we pull
-    /// names from the value arrays only and feed them into `export_ok` (same
-    /// surface as `@EXPORT_OK`; `exports_name` / `find_exporters` then answer
-    /// `true`). Recognized by shape, so the plain `our %EXPORT_TAGS = (...)`
-    /// assignment and the call-wrapped `Readonly::Hash our %EXPORT_TAGS => (...)`
-    /// (and Const::Fast and friends) ride the same path — `table` is just the
-    /// list literal, whatever produced it.
+    /// a list of `tag => [ name, ... ]` pairs. Only the *member* names are
+    /// exports — the tag names are selectors, not subs — so they feed
+    /// `export_ok` (same surface as `@EXPORT_OK`; `exports_name` /
+    /// `find_exporters` then answer `true`). Recognized by shape, so the plain
+    /// `our %EXPORT_TAGS = (...)` assignment and the call-wrapped
+    /// `Readonly::Hash our %EXPORT_TAGS => (...)` (and Const::Fast and
+    /// friends) ride the same path — `table` is just the list literal,
+    /// whatever produced it.
     pub(super) fn fold_export_tags_table(&mut self, table: Node<'a>) {
-        let mut names = Vec::new();
-        // Track the most recent tag-name key so each value array attributes its
-        // members to the right tag for the `:tag` consumer selector. The table
-        // is a flat `key => [..], key2 => [..]` list, so the key precedes its
-        // array in named-child order.
-        let mut pending_tag: Option<String> = None;
+        for pair in self.hash_pairs(table) {
+            // Tag members are sub names exactly like `@EXPORT_OK` entries; drop
+            // sigil'd globals / nested tag refs the array might have contributed.
+            let members = Self::keep_sub_export_names(pair.names.into_iter().map(|(name, _)| name));
+            // `:DEFAULT` is the Exporter alias for `@EXPORT`, synthesized in
+            // `ExportSurface`, so don't store it as a literal tag here.
+            let tag = pair.key.as_deref().unwrap_or_default().trim_start_matches([':', '-']);
+            if !tag.is_empty() {
+                self.export_tags.entry(tag.to_string()).or_default().extend(members.iter().cloned());
+            }
+            self.record_runtime_exports(members);
+        }
         for child in crate::cst::list_elements(table) {
-            // Member names live in the value arrays (after each tag key); the
-            // bareword/string keys are selectors, not subs, so they're skipped.
             if child.is(Kind::AnonymousArrayExpression) {
-                let members = Self::keep_sub_export_names(self.extract_string_names(child));
-                if let Some(tag) = pending_tag.take() {
-                    self.export_tags.entry(tag).or_default().extend(members.iter().cloned());
-                }
-                names.extend(members);
                 self.record_export_member_sites(child);
-            } else if let Ok(text) = child.utf8_text(self.source) {
-                // A tag-name key: a bareword/string before its member array.
-                // `:DEFAULT` is the Exporter alias for `@EXPORT`, synthesized in
-                // `ExportSurface`, so don't store it as a literal tag here.
-                let tag = text.trim().trim_matches(|c| c == '\'' || c == '"').trim_start_matches([':', '-']);
-                if !tag.is_empty() {
-                    pending_tag = Some(tag.to_string());
-                }
             }
         }
-        // Tag members are sub names exactly like `@EXPORT_OK` entries; drop
-        // sigil'd globals / nested tag refs the array might have contributed.
-        let names = Self::keep_sub_export_names(names);
-        self.record_runtime_exports(names);
     }
 
     /// Recognize a call whose args declare `%EXPORT_TAGS` and fold the trailing
