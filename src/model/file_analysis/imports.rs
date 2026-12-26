@@ -363,6 +363,14 @@ impl<'a> ExportSurface<'a> {
         self.optional_set.as_deref().unwrap_or(&self.analysis.export_ok)
     }
 
+    /// The names of the module's own tags, sorted, without a prefix.
+    pub fn tag_names(&self) -> Vec<&str> {
+        let tags = self.tags.as_ref().unwrap_or(&self.analysis.export_tags);
+        let mut names: Vec<&str> = tags.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
     /// Members of a `%EXPORT_TAGS` tag, with `:DEFAULT` synthesized as
     /// `@EXPORT` (the Exporter special-case). The `tag` argument is the bare
     /// tag name (no `:`/`-` prefix). `None` if the tag is unknown.

@@ -382,8 +382,6 @@ fn a_statement_after_use_on_its_line_is_not_the_use_line() {
         use_ctx(source, Point::new(0, 22)),
         Some(CursorContext::UseStatement {
             module_prefix: "Shop::".to_string(),
-            in_import_list: false,
-            module_name: None,
         })
     );
 }
@@ -404,8 +402,6 @@ fn test_use_context_module_prefix() {
         ctx,
         Some(CursorContext::UseStatement {
             module_prefix: "Mojo::Ba".to_string(),
-            in_import_list: false,
-            module_name: None,
         })
     );
 }
@@ -418,8 +414,6 @@ fn test_use_context_empty_prefix() {
         ctx,
         Some(CursorContext::UseStatement {
             module_prefix: String::new(),
-            in_import_list: false,
-            module_name: None,
         })
     );
 }
@@ -430,11 +424,11 @@ fn test_use_context_import_list_qw() {
     let ctx = use_ctx(source, Point::new(0, 20));
     assert_eq!(
         ctx,
-        Some(CursorContext::UseStatement {
-            module_prefix: String::new(),
-            in_import_list: true,
-            module_name: Some("List::Util".to_string()),
-        })
+        Some(CursorContext::Import(ImportAt {
+            module: "List::Util".to_string(),
+            typed: Span { start: Point::new(0, 18), end: Point::new(0, 20) },
+            unquoted: false,
+        }))
     );
 }
 
@@ -444,11 +438,11 @@ fn test_use_context_import_list_bare_string() {
     let ctx = use_ctx(source, Point::new(0, 11));
     assert_eq!(
         ctx,
-        Some(CursorContext::UseStatement {
-            module_prefix: String::new(),
-            in_import_list: true,
-            module_name: Some("Foo".to_string()),
-        })
+        Some(CursorContext::Import(ImportAt {
+            module: "Foo".to_string(),
+            typed: Span { start: Point::new(0, 9), end: Point::new(0, 11) },
+            unquoted: false,
+        }))
     );
 }
 
@@ -460,8 +454,6 @@ fn a_pragmas_name_is_a_module_name() {
             use_ctx(source, Point::new(0, source.len())),
             Some(CursorContext::UseStatement {
                 module_prefix: prefix.to_string(),
-                in_import_list: false,
-                module_name: None,
             }),
             "{source:?}"
         );
@@ -485,8 +477,6 @@ fn test_require_context_module_prefix() {
         ctx,
         Some(CursorContext::UseStatement {
             module_prefix: "DBI".to_string(),
-            in_import_list: false,
-            module_name: None,
         })
     );
 }

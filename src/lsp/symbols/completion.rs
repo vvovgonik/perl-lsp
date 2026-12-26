@@ -623,32 +623,31 @@ fn completion_items_native(
             candidates.into_iter().filter(|c| !used.contains(&c.label)).collect()
             }
         }
-        Slot::Import { ref module } => {
-            if let Some(ref name) = module {
-                // The export surface is entity content on `CachedModule`;
-                // the "still indexing" placeholder is a slot affordance
-                // (no entity to gather yet), so it stays adapter-side.
-                // Union across every candidate file of the module — a split
-                // exporter's surface spans the set (dedup by label, first
-                // candidate's detail wins).
-                let cands = module_index.visible_def_candidates(name, Acquire::Land);
-                if cands.is_empty() {
-                    return (vec![import_list_loading_placeholder(name)], false);
+        Slot::Import(ref at) => {
+            // The export surface is entity content on `CachedModule`; the
+            // "still indexing" placeholder is a slot affordance (no entity
+            // to gather yet), so it stays adapter-side. Union across every
+            // candidate file of the module — a split exporter's surface
+            // spans the set (dedup by label, first candidate's detail wins).
+            let cands = module_index.visible_def_candidates(&at.module, Acquire::Land);
+            let mut exports: Vec<_> = cands
+                .iter()
+                .flat_map(|cached| {
+                    module_index.whole_present(cached).import_list_candidates(&at.module, module_index)
+                })
+                .collect();
+            if cands.is_empty() {
+                if analysis.find_type_decl(&at.module).is_none() {
+                    return (vec![import_list_loading_placeholder(&at.module)], false);
                 }
-                let mut seen = std::collections::HashSet::new();
-                return (
-                    cands
-                        .iter()
-                        .flat_map(|cached| {
-                            module_index.whole_present(cached).import_list_candidates()
-                        })
-                        .filter(|c| seen.insert(c.label.clone()))
-                        .map(candidate_to_completion_item)
-                        .collect(),
-                    false,
-                );
+                exports = analysis.import_list_candidates(&at.module, module_index);
             }
-            Vec::new()
+            let mut seen = std::collections::HashSet::new();
+            let items = exports
+                .into_iter()
+                .filter(|c| seen.insert(c.label.clone()))
+                .map(|c| replacing(candidate_to_completion_item(c), at.typed, at.unquoted));
+            return (items.collect(), false);
         }
         Slot::RuntimeWord(ref at) => {
             let words = crate::model::conventions::conventions_of(&analysis.language).runtime_words(&at.vocabulary);

@@ -105,54 +105,40 @@ impl FileAnalysis {
         out
     }
 
-    /// Completion candidates for `use Module qw(|)` — this module's export
-    /// surface, `@EXPORT` first (sort tier 10) then `@EXPORT_OK` (tier 20),
-    /// deduped. Detail carries the resolved return type when known. The
-    /// adapter projects these; the "still indexing" affordance for a
-    /// not-yet-cached module is the adapter's (there's no entity to gather).
-    pub fn import_list_candidates(&self) -> Vec<CompletionCandidate> {
-        let mut items = Vec::new();
+    /// Completion candidates for `use Module qw(|)` — what this file exports
+    /// as `module`: `@EXPORT` first (sort tier 10), then `@EXPORT_OK` (20),
+    /// then the tags (30), deduped. Detail carries the resolved return type
+    /// when known. The adapter projects these; the "still indexing"
+    /// affordance for a not-yet-cached module is the adapter's (there's no
+    /// entity to gather).
+    pub fn import_list_candidates(&self, module: &str, module_index: &dyn CrossFileLookup) -> Vec<CompletionCandidate> {
+        let surface = self.export_surface_with_index(module, module_index);
+        let candidate = |label: String, kind, detail: Option<String>, sort_priority| CompletionCandidate {
+            label,
+            kind,
+            is_static: false,
+            detail: detail.map(Into::into),
+            insert_text: None,
+            sort_priority,
+            additional_edits: vec![],
+            import_fact: None,
+            display_override: None,
+            member_rank: None,
+        };
+        let returns =
+            |name: &str| Some(format!("→ {}", self.render_type(&self.sub_info_view(name)?.return_type(None)?)));
         let mut seen = HashSet::new();
-        for name in &self.export {
-            if seen.insert(name.clone()) {
-                let detail = self
-                    .sub_info_view(name)
-                    .and_then(|s| s.return_type(None))
-                    .map(|rt| format!("@EXPORT → {}", self.render_type(&rt)))
-                    .or_else(|| Some("@EXPORT".to_string()));
-                items.push(CompletionCandidate {
-                    label: name.clone(),
-                    kind: SymKind::Sub,
-                    is_static: false,
-                    detail: detail.map(Into::into),
-                    insert_text: None,
-                    sort_priority: 10,
-                    additional_edits: vec![],
-                    import_fact: None,
-                    display_override: None,
-                    member_rank: None,
-                });
-            }
+        let mut items = Vec::new();
+        for name in surface.default_set().iter().filter(|name| seen.insert(name.as_str())) {
+            let detail = returns(name).map_or("@EXPORT".to_string(), |rt| format!("@EXPORT {rt}"));
+            items.push(candidate(name.clone(), SymKind::Sub, Some(detail), 10));
         }
-        for name in &self.export_ok {
-            if seen.insert(name.clone()) {
-                let detail = self
-                    .sub_info_view(name)
-                    .and_then(|s| s.return_type(None))
-                    .map(|rt| format!("→ {}", self.render_type(&rt)));
-                items.push(CompletionCandidate {
-                    label: name.clone(),
-                    kind: SymKind::Sub,
-                    is_static: false,
-                    detail: detail.map(Into::into),
-                    insert_text: None,
-                    sort_priority: 20,
-                    additional_edits: vec![],
-                    import_fact: None,
-                    display_override: None,
-                    member_rank: None,
-                });
-            }
+        for name in surface.optional_set().iter().filter(|name| seen.insert(name.as_str())) {
+            items.push(candidate(name.clone(), SymKind::Sub, returns(name), 20));
+        }
+        for tag in surface.tag_names() {
+            let count = surface.tag_members(tag).map_or(0, |members| members.len());
+            items.push(candidate(format!(":{tag}"), SymKind::Module, Some(format!("tag: {count} names")), 30));
         }
         items
     }

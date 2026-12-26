@@ -32,7 +32,7 @@ enum Slot {
     /// bare identifier — wants: the visible-universe projection (complete())
     Identifier { prefix: String },
     /// use Foo qw(|  /  #include "|  — wants: the named surface / headers
-    Import { module: Option<String> },
+    Import { module: String, typed: Span, unquoted: bool },
     /// use |  /  Foo::| drill — wants: complete_modules() / sub-packages
     ModulePath { prefix: String },
     /// FOO x; — a type is expected here

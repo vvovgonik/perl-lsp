@@ -99,7 +99,7 @@ pub enum Slot {
     /// known only to the analysis of the buffer the sentinel finished.
     Label { prefix: String, labels: Vec<crate::model::file_analysis::CompletionCandidate> },
     /// `use Foo qw(|` — the named module's import surface.
-    Import { module: Option<String> },
+    Import(cursor_context::ImportAt),
     /// `use feature '|'` — a word of the runtime's own closed vocabulary,
     /// which the language's conventions list.
     RuntimeWord(cursor_context::RuntimeWordAt),
@@ -371,13 +371,10 @@ fn slot_from_cursor_context(ctx: CursorContext, typed: &str) -> DetectedSlot {
             Slot::Key { owner: OwnerCtx { owner_type, var_text, source_sub, held } },
             DetectorArm::HashKey,
         ),
-        CursorContext::UseStatement { module_prefix, in_import_list, module_name } => {
-            if in_import_list {
-                (Slot::Import { module: module_name }, DetectorArm::ImportList)
-            } else {
-                (Slot::ModulePath { prefix: module_prefix }, DetectorArm::UseModule)
-            }
+        CursorContext::UseStatement { module_prefix } => {
+            (Slot::ModulePath { prefix: module_prefix }, DetectorArm::UseModule)
         }
+        CursorContext::Import(at) => (Slot::Import(at), DetectorArm::ImportList),
         CursorContext::RuntimeWord(at) => (Slot::RuntimeWord(at), DetectorArm::RuntimeWord),
         CursorContext::Parent(at) => (Slot::Parent(at), DetectorArm::Parent),
         CursorContext::Jump { labels } => (Slot::Jump { labels }, DetectorArm::Jump),

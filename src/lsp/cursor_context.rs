@@ -39,15 +39,13 @@ pub enum CursorContext {
         source_sub: Option<String>,
         held: Option<crate::model::file_analysis::KeyOwners>,
     },
-    /// On a `use`/`require` line — completing module name or import list.
+    /// After `use`, `no` or `require`, where a module is named.
     UseStatement {
         /// Module name typed so far (e.g. "Mojo::Ba" or "" if just "use ")
         module_prefix: String,
-        /// If true, cursor is inside the import list (qw, parens, or bare string after module)
-        in_import_list: bool,
-        /// The fully typed module name (only set when in_import_list is true)
-        module_name: Option<String>,
     },
+    /// In a module's import list.
+    Import(ImportAt),
     /// Where only a word of the runtime's own closed vocabulary can stand.
     RuntimeWord(RuntimeWordAt),
     /// In the import list of `use parent` or `use base`.
@@ -75,6 +73,16 @@ pub struct RuntimeWordAt {
     /// hold `:` and `.`, where a client's own idea of a word stops short.
     pub typed: Span,
     /// The word has to be written as a string here: `use feature |`.
+    pub unquoted: bool,
+}
+
+/// A name being asked of `module`.
+#[derive(Debug, PartialEq)]
+pub struct ImportAt {
+    pub module: String,
+    /// What an accepted name replaces, and whether it needs quotes, as in
+    /// `RuntimeWordAt`.
+    pub typed: Span,
     pub unquoted: bool,
 }
 
@@ -651,7 +659,12 @@ pub fn use_context_at(tree: &Tree, source: &[u8], point: Point) -> Option<Cursor
     let point = Point::new(point.row, point.column.min(line.len()));
     let check_point = if point.column > 0 { Point::new(point.row, point.column - 1) } else { point };
     let node = tree.root_node().descendant_for_point_range(check_point, check_point)?;
+    let mut in_quotes = false;
     let (stmt, is_require) = upward(node).find_map(|node| {
+        in_quotes |= matches!(
+            node.kind_of(),
+            Kind::QuotedWordList | Kind::StringLiteral | Kind::InterpolatedStringLiteral
+        );
         let is_require = match node.kind_of() {
             Kind::UseStatement | Kind::UseVersionStatement => false,
             Kind::RequireExpression | Kind::RequireVersionExpression => true,
@@ -667,10 +680,13 @@ pub fn use_context_at(tree: &Tree, source: &[u8], point: Point) -> Option<Cursor
         Some((node, is_require))
     })?;
     let start = stmt.start_position();
-    if start.row != point.row || point.column < start.column {
+    // A half-typed statement swallows the lines after it, so on a later line
+    // only quotes tell the list from the code that follows.
+    if point < start || (point.row > start.row && !in_quotes) {
         return None;
     }
-    let typed = line.get(start.column..point.column)?;
+    let source = std::str::from_utf8(source).ok()?;
+    let typed = source.get(stmt.start_byte()..crate::build::cursor_sentinel::point_to_byte(source, point))?;
     let after = typed.trim_start_matches(is_perl_word_char);
     // `use‸` is still the keyword.
     if !after.starts_with(char::is_whitespace) {
@@ -682,14 +698,17 @@ pub fn use_context_at(tree: &Tree, source: &[u8], point: Point) -> Option<Cursor
     }
     if let Some(at) = text.find(|c| !is_perl_word_char(c) && c != ':').filter(|_| !is_require) {
         let (module, list) = text.split_at(at);
+        // `utf8` takes no list; the others' holds paths and new names.
+        if matches!(module, "utf8" | "lib" | "constant") {
+            return Some(CursorContext::General);
+        }
+        let (word, unquoted) = import_word(list)?;
         let vocabulary = RuntimeVocabulary::PragmaWords(module.to_string());
         if !PERL_CONVENTIONS.runtime_words(&vocabulary).is_empty() {
-            let (word, unquoted) = import_word(list)?;
             let at = runtime_word(vocabulary, line, point, word.len());
             return Some(CursorContext::RuntimeWord(RuntimeWordAt { unquoted, ..at }));
         }
         if let Some(pragma) = parent_pragma(module) {
-            let (word, unquoted) = import_word(list)?;
             let before = &list[..list.len() - word.len()];
             let first = !before.trim_start().trim_start_matches("qw").contains(is_perl_word_char);
             return Some(CursorContext::Parent(ParentAt {
@@ -700,8 +719,14 @@ pub fn use_context_at(tree: &Tree, source: &[u8], point: Point) -> Option<Cursor
                 flag: pragma.loads_nothing.filter(|_| first),
             }));
         }
+        return Some(CursorContext::Import(ImportAt {
+            module: module.to_string(),
+            typed: typed_span(line, point, word.len()),
+            unquoted,
+        }));
     }
-    Some(detect_use_context(text, is_require))
+    let module_end = text.find(|c: char| c.is_whitespace() || matches!(c, '(' | '\'' | '"' | ';')).unwrap_or(text.len());
+    Some(CursorContext::UseStatement { module_prefix: text[..module_end].to_string() })
 }
 
 /// `v5`, `v5.`, `v5.3`: a version being typed, which no module's name is.
@@ -748,6 +773,10 @@ fn import_word(list: &str) -> Option<(&str, bool)> {
         } else if matches!(c, '\'' | '"') {
             quoted = Some((c, false));
             start = next;
+        } else if c == '#' {
+            // The list resumes on the line after a comment.
+            while chars.next_if(|(_, c)| *c != '\n').is_some() {}
+            chars.peek()?;
         } else if c == ';' {
             return None;
         } else if !is_perl_word_char(c) && !matches!(c, ':' | '-') {
@@ -759,39 +788,6 @@ fn import_word(list: &str) -> Option<(&str, bool)> {
 }
 
 /// Extract the invocant token from the text before `->` or `{`.
-/// Detect whether we're completing a module name or an import list on a use/require line.
-/// `text` is the content after "use " / "require ", up to the cursor position.
-fn detect_use_context(text: &str, is_require: bool) -> CursorContext {
-    // Skip special pragmas that don't take module-style arguments
-    if text.starts_with("utf8") || text.starts_with("constant ")
-        || text.starts_with("lib ")
-    {
-        return CursorContext::General;
-    }
-
-    // Find the module name: sequence of word chars and :: up to whitespace/paren/quote/semicolon
-    let module_end = text.find(|c: char| c.is_whitespace() || c == '(' || c == '\'' || c == '"' || c == ';')
-        .unwrap_or(text.len());
-    let module_prefix = &text[..module_end];
-
-    // If there's content after the module name, we're in the import list
-    let rest = text[module_end..].trim_start();
-    if !rest.is_empty() && !module_prefix.is_empty() && !is_require {
-        return CursorContext::UseStatement {
-            module_prefix: String::new(),
-            in_import_list: true,
-            module_name: Some(module_prefix.to_string()),
-        };
-    }
-
-    // Still typing the module name
-    CursorContext::UseStatement {
-        module_prefix: module_prefix.to_string(),
-        in_import_list: false,
-        module_name: None,
-    }
-}
-
 fn extract_invocant_from_prefix(prefix: &str) -> &str {
     let bytes = prefix.as_bytes();
     let end = bytes.len();

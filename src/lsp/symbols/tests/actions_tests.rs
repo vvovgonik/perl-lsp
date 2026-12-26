@@ -1016,10 +1016,48 @@ fn a_parent_list_offers_classes() {
 
 /// A module file declaring `package`.
 fn module_at(path: &str, package: &str) -> std::sync::Arc<crate::index::module_index::CachedModule> {
+    module_holding(path, &format!("package {package};\nsub new {{}}\n1;\n"))
+}
+
+fn module_holding(path: &str, source: &str) -> std::sync::Arc<crate::index::module_index::CachedModule> {
     std::sync::Arc::new(crate::index::module_index::CachedModule::new(
         crate::util::canonical_path::CanonicalPath::resolve(std::path::PathBuf::from(path)),
-        std::sync::Arc::new(parse_analysis(&format!("package {package};\nsub new {{}}\n1;\n"))),
+        std::sync::Arc::new(parse_analysis(source)),
     ))
+}
+
+/// An import list offers what the module exports, its tags included,
+/// wherever in the list the cursor is.
+#[test]
+fn an_import_list_offers_the_modules_exports() {
+    let idx = ModuleIndex::new_for_test();
+    idx.set_workspace_root(None);
+    let tools = "package Tools;\nour @EXPORT = qw(hammer $Level);\nour @EXPORT_OK = qw(saw);\n\
+                 our %EXPORT_TAGS = (cut => [qw(saw)]);\n1;\n";
+    idx.insert_cache("Tools", Some(module_holding("/w/lib/Tools.pm", tools)));
+    for (source, label, want) in [
+        ("use Tools qw(|);", "saw", "use Tools qw(saw);"),
+        ("use Tools qw(:c|);", ":cut", "use Tools qw(:cut);"),
+        ("use Tools qw(hammer $L|);", "$Level", "use Tools qw(hammer $Level);"),
+        ("use Tools 'sa|';", "saw", "use Tools 'saw';"),
+        ("use Tools |;", "saw", "use Tools 'saw';"),
+        ("use Tools('saw', |);", ":cut", "use Tools('saw', ':cut');"),
+        ("use Tools qw(\n    hammer\n    sa|\n);", "saw", "use Tools qw(\n    hammer\n    saw\n);"),
+        ("use Tools qw(\n    |\n);", ":cut", "use Tools qw(\n    :cut\n);"),
+        ("use Tools (\n    'hammer', # don't\n    's|',\n);", "saw", "use Tools (\n    'hammer', # don't\n    'saw',\n);"),
+        ("use feature qw(\n    sa|\n);", "say", "use feature qw(\n    say\n);"),
+    ] {
+        let offered = accepted_at_bar_beside(source, &idx);
+        let accepted = offered.iter().find(|(l, _)| l == label).map(|(_, buffer)| buffer.as_str());
+        assert_eq!(accepted, Some(want), "{source:?}");
+        assert!(offered.iter().all(|(l, _)| l != "abs"), "{source:?} takes no function");
+    }
+    // A statement the parser reads on into has left the list.
+    let past = accepted_at_bar_beside("use Tools\nmy $x = |;\n", &idx);
+    assert!(past.iter().any(|(l, _)| l == "abs"), "{past:?}");
+    // A package of this file exports without being loaded from one.
+    let here = accepted_at_bar(&format!("{tools}package main;\nuse Tools qw(sa|);\n").replace("1;\n", ""));
+    assert!(here.iter().any(|(l, _)| l == "saw"), "{here:?}");
 }
 
 /// Labels offered at `line:character` of `source`, against an empty index.
