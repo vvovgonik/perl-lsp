@@ -1060,6 +1060,33 @@ fn an_import_list_offers_the_modules_exports() {
     assert!(here.iter().any(|(l, _)| l == "saw"), "{here:?}");
 }
 
+/// Names asked for leave the module's others unimported, however the list is
+/// quoted: only a `qw` one can still take them in.
+#[test]
+fn a_name_not_asked_for_is_not_called_imported() {
+    let idx = ModuleIndex::new_for_test();
+    idx.set_workspace_root(None);
+    let tools = "package Tools;\nour @EXPORT = qw(hammer);\nour @EXPORT_OK = qw(saw);\nsub hammer {}\nsub saw {}\n1;\n";
+    idx.insert_cache("Tools", Some(module_holding("/w/lib/Tools.pm", tools)));
+    for (used, imported) in [
+        ("use Tools;", &["hammer"][..]),
+        ("use Tools 'saw';", &["saw"]),
+        ("use Tools qw(saw);", &["saw"]),
+    ] {
+        let source = format!("{used}\n\n");
+        let tree = crate::index::document::Document::new(source.clone()).unwrap().tree;
+        let at = Position { line: 1, character: 0 };
+        let items = completion_items_for_test(&parse_analysis(&source), &tree, &source, at, &idx, None);
+        let mut names: Vec<&str> = items
+            .iter()
+            .filter(|i| i.detail.as_deref().is_some_and(|d| d.contains("imported from Tools")))
+            .map(|i| i.label.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, imported, "{used}");
+    }
+}
+
 /// The names a module exports, read out of the hashes it keeps them in.
 #[test]
 fn an_import_list_reads_exports_kept_in_a_hash() {

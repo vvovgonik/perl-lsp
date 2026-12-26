@@ -73,6 +73,10 @@ pub(super) fn import_candidates(
         if !mask.contains(RoleMask::DEPENDENCY) {
             continue;
         }
+        // Names asked for in a list no name can join leave the others out.
+        if !import.explicit_symbols().is_empty() && import.qw_close_paren.is_none() {
+            continue;
+        }
         for cached in &cands {
             let surface = cached.analysis.export_surface_with_index(&import.module_name, idx);
             let all_exported: Vec<&String> = if import.explicit_symbols().is_empty() {
